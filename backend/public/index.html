@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lifeline Mesh · Responder dashboard</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --bg:#fffbfa; --fg:#1b1b1b; --card:#f3eeed; --line:#ddd; --crit:#d32f2f; --high:#ef6c00; --norm:#f9a825; --low:#2e7d32; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#121212; --fg:#eee; --card:#1e1e1e; --line:#333; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:12px 16px; background:#b71c1c; color:#fff; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:12px; padding:12px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  #map { height: 420px; border-radius:8px; border:1px solid var(--line); background:var(--card); }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; font-weight:600; color:#fff; }
+  .p3 { background:var(--crit); } .p2 { background:var(--high); } .p1 { background:var(--norm); color:#000; } .p0 { background:var(--low); }
+  button, select, input { font:inherit; padding:4px 8px; }
+  .muted { color:#888; font-size:12px; }
+  #login { padding:24px; max-width:420px; margin:auto; }
+</style>
+</head>
+<body>
+<header><h1>🆘 Lifeline Mesh · Responder dashboard</h1><span id="count"></span><label>Filter <select id="filter"><option value="">All</option><option value="3">Critical</option><option value="2">High+</option></select></label><button id="logout">Sign out</button></header>
+<div id="login" hidden>
+  <p>Enter the responder token printed when the server started.</p>
+  <input id="token" type="password" placeholder="Responder token" style="width:100%"><br><br>
+  <button id="go">Sign in</button> <span id="err" class="muted"></span>
+</div>
+<main id="app" hidden>
+  <section><div id="map"></div><p class="muted">Map tiles need internet (© OpenStreetMap contributors). The table works without them.</p></section>
+  <section><div style="overflow:auto"><table><thead><tr><th>Priority</th><th>Type</th><th>Message</th><th>From</th><th>Hops</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const PRI = ['Low','Normal','High','Critical'];
+const STATUSES = ['RECEIVED','ACKNOWLEDGED','DISPATCHED','RESOLVED'];
+let token = sessionStorage.getItem('token') || '';
+let map = null, layer = null, timer = null;
+
+function show() { $('login').hidden = !!token; $('app').hidden = !token; if (token) { start(); } }
+$('go').onclick = () => { token = $('token').value.trim(); sessionStorage.setItem('token', token); show(); };
+$('logout').onclick = () => { token = ''; sessionStorage.removeItem('token'); clearInterval(timer); show(); };
+$('filter').onchange = () => refresh();
+
+function start() {
+  if (!map && window.L) {
+    map = L.map('map').setView([22, 79], 5);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap contributors' }).addTo(map);
+    layer = L.layerGroup().addTo(map);
+  }
+  refresh(); clearInterval(timer); timer = setInterval(refresh, 4000);
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/responder/messages', { headers: { Authorization: 'Bearer ' + token } });
+    if (r.status === 401) { token = ''; sessionStorage.removeItem('token'); $('err').textContent = 'Wrong token'; show(); return; }
+    render((await r.json()).messages);
+  } catch (e) { $('count').textContent = 'server unreachable'; }
+}
+
+function cell(tr, text) { const td = document.createElement('td'); td.textContent = text; tr.appendChild(td); return td; }
+
+function render(list) {
+  const min = parseInt($('filter').value || '0', 10);
+  list = list.filter((m) => m.priority >= min);
+  $('count').textContent = list.length + ' message(s)';
+  const rows = $('rows'); rows.textContent = '';
+  if (layer) layer.clearLayers();
+  for (const m of list) {
+    const tr = document.createElement('tr');
+    const p = cell(tr, ''); const pill = document.createElement('span'); pill.className = 'pill p' + m.priority; pill.textContent = PRI[m.priority]; p.appendChild(pill);
+    cell(tr, m.type);
+    cell(tr, m.sealed && !m.decrypted ? '🔒 (cannot decrypt) ' : (m.text || '(no description)') + (m.lat != null ? ` 📍 ${m.lat.toFixed(4)}, ${m.lon.toFixed(4)}` : ''));
+    cell(tr, m.senderName + ' · ' + m.senderId);
+    cell(tr, String(m.hop) + (m.path.length ? ' via ' + m.path.map((h) => h.name || h.nodeId).join(' → ') : ''));
+    const st = cell(tr, ''); const sel = document.createElement('select');
+    for (const s of STATUSES) { const o = document.createElement('option'); o.value = s; o.textContent = s; if (s === m.status) o.selected = true; sel.appendChild(o); }
+    sel.onchange = async () => { await fetch('/api/responder/messages/' + encodeURIComponent(m.id) + '/status', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ status: sel.value }) }); refresh(); };
+    st.appendChild(sel);
+    rows.appendChild(tr);
+    if (layer && m.lat != null) L.marker([m.lat, m.lon]).bindPopup(document.createTextNode ? (() => { const d = document.createElement('div'); d.textContent = m.type + ': ' + (m.text || ''); return d; })() : '').addTo(layer);
+  }
+}
+show();
+</script>
+</body>
+</html>
